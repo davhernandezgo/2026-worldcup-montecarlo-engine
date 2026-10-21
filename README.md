@@ -4,6 +4,7 @@
 ![React Version](https://img.shields.io/badge/React-18.x-61DAFB?style=flat&logo=react)
 ![Monte Carlo](https://img.shields.io/badge/Algorithm-Monte_Carlo-FF4F00?style=flat)
 ![Architecture](https://img.shields.io/badge/Architecture-Concurrent-blueviolet?style=flat)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](https://opensource.org/licenses/MIT)
 
 [🇺🇸 English Version](#-english-version) | [🇪🇸 Versión en Español](#-versión-en-español)
 
