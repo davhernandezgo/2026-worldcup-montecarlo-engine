@@ -154,27 +154,11 @@ export default function TournamentView() {
       if (!res.ok) throw new Error('Error al conectar con el motor de simulación');
       const data = await res.json();
       setResults(data);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || 'Error en la simulación del torneo');
+      setError(err instanceof Error ? err.message : 'Error en la simulación del torneo');
     }
     setLoading(false);
-  };
-
-  const renderMatch = (match: MatchNode, isFinal = false) => {
-    if (!match) return null;
-    return (
-      <div className={`bracket-match ${isFinal ? 'bracket-final' : ''}`} key={`${match.teamA}-${match.teamB}`}>
-        <div className={`bracket-team ${match.winner === match.teamA ? 'winner' : ''}`}>
-          <span>{match.teamA}</span>
-          <span>{match.scoreA.toFixed(1)}</span>
-        </div>
-        <div className={`bracket-team ${match.winner === match.teamB ? 'winner' : ''}`}>
-          <span>{match.teamB}</span>
-          <span>{match.scoreB.toFixed(1)}</span>
-        </div>
-      </div>
-    );
   };
 
   return (

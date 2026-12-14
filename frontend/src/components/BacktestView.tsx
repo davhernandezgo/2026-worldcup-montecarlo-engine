@@ -27,22 +27,20 @@ export default function BacktestView() {
 
   // UX Trick: Simulated progress bar while backend crunches numbers
   useEffect(() => {
-    let interval: any;
-    if (loading) {
-      setProgress(0);
-      interval = setInterval(() => {
-        setProgress(p => {
-          if (p >= 95) return 95; // Hold at 95% until backend actually returns
-          return p + (100 / 25); // Target ~2.5 seconds to reach 100% (25 ticks of 100ms)
-        });
-      }, 100);
-    } else {
-      setProgress(100); // Complete
+    if (!loading) {
+      return;
     }
+    const interval: ReturnType<typeof setInterval> = setInterval(() => {
+      setProgress(p => {
+        if (p >= 95) return 95; // Hold at 95% until backend actually returns
+        return p + (100 / 25); // Target ~2.5 seconds to reach 100% (25 ticks of 100ms)
+      });
+    }, 100);
     return () => clearInterval(interval);
   }, [loading]);
 
   const runBacktest = async () => {
+    setProgress(0);
     setLoading(true);
     setError('');
     setResults(null);
@@ -57,10 +55,11 @@ export default function BacktestView() {
       if (!res.ok) throw new Error('Error al ejecutar Backtest en el servidor Go');
       const data = await res.json();
       setResults(data);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || 'Error en la simulación concurrente');
+      setError(err instanceof Error ? err.message : 'Error en la simulación concurrente');
     }
+    setProgress(100);
     setLoading(false);
   };
 
