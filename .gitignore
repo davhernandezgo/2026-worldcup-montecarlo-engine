@@ -2,6 +2,8 @@
 backend/engine
 backend/simulator
 backend/simulator.exe
+backend/2026-worldcup-montecarlo-engine
+backend/coverage.out
 frontend/dist/
 dist/
 build/

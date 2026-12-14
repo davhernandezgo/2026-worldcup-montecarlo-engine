@@ -30,6 +30,8 @@ interface SimulationResults {
   analysis: string;
 }
 
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
+
 export default function MatchSimulator() {
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamA, setTeamA] = useState('España');
@@ -51,8 +53,6 @@ export default function MatchSimulator() {
   const [results, setResults] = useState<SimulationResults | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-
-  const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
 
   useEffect(() => {
     fetch(`${API_URL}/api/teams`)
@@ -88,9 +88,9 @@ export default function MatchSimulator() {
       }
       const data = await res.json();
       setResults(data);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || 'Error en la simulación');
+      setError(err instanceof Error ? err.message : 'Error en la simulación');
     }
     setLoading(false);
   };

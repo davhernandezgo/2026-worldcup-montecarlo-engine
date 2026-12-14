@@ -1,7 +1,8 @@
 # 2026 World Cup Predictive Engine
 
-![Go Version](https://img.shields.io/badge/Go-1.21-00ADD8?style=flat&logo=go)
-![React Version](https://img.shields.io/badge/React-18.x-61DAFB?style=flat&logo=react)
+[![CI](https://github.com/davhernandezgo/2026-worldcup-montecarlo-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/davhernandezgo/2026-worldcup-montecarlo-engine/actions/workflows/ci.yml)
+![Go Version](https://img.shields.io/badge/Go-1.22-00ADD8?style=flat&logo=go)
+![React Version](https://img.shields.io/badge/React-19.x-61DAFB?style=flat&logo=react)
 ![Monte Carlo](https://img.shields.io/badge/Algorithm-Monte_Carlo-FF4F00?style=flat)
 ![Architecture](https://img.shields.io/badge/Architecture-Concurrent-blueviolet?style=flat)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](https://opensource.org/licenses/MIT)
