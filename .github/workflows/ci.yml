@@ -43,6 +43,15 @@ jobs:
       - name: Run unit & concurrency tests (-race + coverage)
         run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
 
+      - name: Run Monte Carlo benchmark smoke suite
+        run: go test -run=^$ -bench=BenchmarkSimulate -benchmem -benchtime=50ms ./...
+
+      - name: Upload Go coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-go-coverage
+          path: backend/coverage.out
+
   frontend-react:
     name: Frontend (React + TypeScript + Vite)
     runs-on: ubuntu-latest

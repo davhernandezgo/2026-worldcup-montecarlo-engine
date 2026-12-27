@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -235,5 +238,166 @@ func BenchmarkSimulateMatchConcurrent(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = simulateMatchWithSeed(req, teamA, teamB, 10000, int64(i+1))
+	}
+}
+
+func TestValidateSimulationRequest(t *testing.T) {
+	valid := SimulationRequest{
+		OptaWeight:   0.3,
+		EloWeight:    0.3,
+		SocioWeight:  0.2,
+		EnvWeight:    0.1,
+		RandomWeight: 0.1,
+		WBGT:         24.5,
+		TravelA:      1500,
+		TravelB:      2000,
+		Iterations:   5000,
+	}
+	if err := validateSimulationRequest(valid); err != nil {
+		t.Fatalf("expected valid request, got %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mod  func(*SimulationRequest)
+	}{
+		{"negative optaWeight", func(r *SimulationRequest) { r.OptaWeight = -0.1 }},
+		{"randomWeight > 1", func(r *SimulationRequest) { r.RandomWeight = 1.5 }},
+		{"negative travel", func(r *SimulationRequest) { r.TravelA = -1 }},
+		{"wbgt too high", func(r *SimulationRequest) { r.WBGT = 75 }},
+		{"iterations exceed max", func(r *SimulationRequest) { r.Iterations = maxMatchIterations + 1 }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := valid
+			tc.mod(&req)
+			if err := validateSimulationRequest(req); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestHTTPSeededDeterminismAndValidation(t *testing.T) {
+	ensureTestDataLoaded(t)
+	app := setupApp()
+
+	seed := int64(20260611)
+	reqPayload := SimulationRequest{
+		TeamA:        TeamsList[0].Name,
+		TeamB:        TeamsList[1].Name,
+		OptaWeight:   0.35,
+		EloWeight:    0.35,
+		SocioWeight:  0.15,
+		EnvWeight:    0.05,
+		RandomWeight: 0.10,
+		Iterations:   2000,
+		Seed:         &seed,
+	}
+	raw, err := json.Marshal(reqPayload)
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+
+	runOnce := func() SimulationResponse {
+		req := httptest.NewRequest(http.MethodPost, "/api/simulate", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := app.Test(req, -1)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		var out SimulationResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		return out
+	}
+
+	first := runOnce()
+	second := runOnce()
+	if first != second {
+		t.Fatalf("seeded HTTP simulations diverged: %+v vs %+v", first, second)
+	}
+	if first.Iterations != 2000 || first.SeedUsed != seed {
+		t.Fatalf("expected metadata iterations=2000 seed=%d, got %+v", seed, first)
+	}
+
+	// Negative weight returns 400
+	badReq := httptest.NewRequest(http.MethodPost, "/api/simulate", bytes.NewReader([]byte(`{"teamA":"Spain","teamB":"Brazil","optaWeight":-1}`)))
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := app.Test(badReq, -1)
+	if err != nil {
+		t.Fatalf("bad weight request failed: %v", err)
+	}
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative weight, got %d", badResp.StatusCode)
+	}
+
+	// Excessive backtest simulations returns 400
+	badBt := httptest.NewRequest(http.MethodPost, "/api/backtest", bytes.NewReader([]byte(`{"simulations":9999}`)))
+	badBt.Header.Set("Content-Type", "application/json")
+	badBtResp, err := app.Test(badBt, -1)
+	if err != nil {
+		t.Fatalf("bad backtest request failed: %v", err)
+	}
+	if badBtResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for excessive simulations, got %d", badBtResp.StatusCode)
+	}
+}
+
+func TestContextCancellation(t *testing.T) {
+	ensureTestDataLoaded(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	weights := SimulationRequest{OptaWeight: 0.3, EloWeight: 0.3, SocioWeight: 0.2, EnvWeight: 0.1, RandomWeight: 0.1}
+	_, err := simulateMatchWithContext(ctx, weights, TeamsList[0], TeamsList[1], 10000, 7)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for match, got %v", err)
+	}
+
+	_, err = simulateBacktestWithContext(ctx, weights, 10, 4, 7)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for backtest, got %v", err)
+	}
+}
+
+func TestSimulateTournamentWithSeed_Deterministic(t *testing.T) {
+	ensureTestDataLoaded(t)
+	weights := SimulationRequest{OptaWeight: 0.3, EloWeight: 0.3, SocioWeight: 0.2, EnvWeight: 0.1, RandomWeight: 0.1}
+
+	t1, err := simulateTournamentWithContext(context.Background(), weights, 998877)
+	if err != nil {
+		t.Fatalf("tournament 1 failed: %v", err)
+	}
+	t2, err := simulateTournamentWithContext(context.Background(), weights, 998877)
+	if err != nil {
+		t.Fatalf("tournament 2 failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(t1, t2) {
+		t.Fatalf("parallel group-stage tournament simulation is non-deterministic for identical seed")
+	}
+}
+
+func BenchmarkSimulateTournament(b *testing.B) {
+	if len(TeamsList) == 0 || len(TournamentGroups) == 0 {
+		if err := loadDataFromDir("data"); err != nil {
+			b.Fatalf("failed to load dataset: %v", err)
+		}
+	}
+	weights := SimulationRequest{OptaWeight: 0.3, EloWeight: 0.3, SocioWeight: 0.2, EnvWeight: 0.1, RandomWeight: 0.1}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := simulateTournamentWithContext(context.Background(), weights, int64(i+1))
+		if err != nil {
+			b.Fatalf("tournament error: %v", err)
+		}
 	}
 }
