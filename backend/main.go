@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +17,13 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
+)
+
+const (
+	defaultMatchIterations = 10000
+	maxMatchIterations     = 250000
+	defaultBacktestSims    = 100
+	maxBacktestSims        = 500
 )
 
 type SimulationRequest struct {
@@ -29,15 +38,23 @@ type SimulationRequest struct {
 	WBGT         float64 `json:"wbgt"`
 	TravelA      float64 `json:"travelA"`
 	TravelB      float64 `json:"travelB"`
+	Iterations   int     `json:"iterations,omitempty"`
+	Seed         *int64  `json:"seed,omitempty"`
 }
 
 type SimulationResponse struct {
-	WinProbA      float64 `json:"winProbA"`
-	WinProbB      float64 `json:"winProbB"`
-	DrawProb      float64 `json:"drawProb"`
-	ExpectedGoalA float64 `json:"expectedGoalA"`
-	ExpectedGoalB float64 `json:"expectedGoalB"`
-	Analysis      string  `json:"analysis"`
+	WinProbA       float64    `json:"winProbA"`
+	WinProbB       float64    `json:"winProbB"`
+	DrawProb       float64    `json:"drawProb"`
+	WinProbACI     [2]float64 `json:"winProbACI"`
+	WinProbBCI     [2]float64 `json:"winProbBCI"`
+	DrawProbCI     [2]float64 `json:"drawProbCI"`
+	OutcomeEntropy float64    `json:"outcomeEntropy"`
+	ExpectedGoalA  float64    `json:"expectedGoalA"`
+	ExpectedGoalB  float64    `json:"expectedGoalB"`
+	Analysis       string     `json:"analysis"`
+	Iterations     int        `json:"iterations,omitempty"`
+	SeedUsed       int64      `json:"seedUsed,omitempty"`
 }
 
 type Player struct {
@@ -71,7 +88,9 @@ var TournamentGroups []Group
 
 // TournamentRequest wraps base weights for full-tournament and backtest runs.
 type TournamentRequest struct {
-	Weights SimulationRequest `json:"weights"`
+	Weights     SimulationRequest `json:"weights"`
+	Simulations int               `json:"simulations,omitempty"`
+	Seed        *int64            `json:"seed,omitempty"`
 }
 
 type GroupStanding struct {
@@ -179,6 +198,25 @@ func loadData() {
 	}
 }
 
+func validateSimulationRequest(req SimulationRequest) error {
+	if req.OptaWeight < 0 || req.EloWeight < 0 || req.SocioWeight < 0 || req.EnvWeight < 0 || req.RandomWeight < 0 {
+		return errors.New("simulation weights must be non-negative")
+	}
+	if req.RandomWeight > 1.0 {
+		return errors.New("randomWeight must be <= 1.0")
+	}
+	if req.TravelA < 0 || req.TravelB < 0 {
+		return errors.New("travel distances must be non-negative")
+	}
+	if req.WBGT < -30 || req.WBGT > 60 {
+		return errors.New("wbgt must be between -30 and 60 Celsius")
+	}
+	if req.Iterations < 0 || req.Iterations > maxMatchIterations {
+		return fmt.Errorf("iterations must be between 1 and %d", maxMatchIterations)
+	}
+	return nil
+}
+
 func setupApp() *fiber.App {
 	app := fiber.New()
 	app.Use(cors.New())
@@ -208,6 +246,12 @@ func setupApp() *fiber.App {
 		if err := c.BodyParser(req); err != nil {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 		}
+		if err := validateSimulationRequest(*req); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
+		if req.TeamA == req.TeamB && req.TeamA != "" {
+			return c.Status(400).JSON(fiber.Map{"error": "teamA and teamB must be different teams"})
+		}
 
 		teamA, okA := TeamsDB[req.TeamA]
 		teamB, okB := TeamsDB[req.TeamB]
@@ -215,7 +259,19 @@ func setupApp() *fiber.App {
 			return c.Status(400).JSON(fiber.Map{"error": "Team not found"})
 		}
 
-		res := simulateMatchConcurrent(*req, teamA, teamB, 10000)
+		iterations := req.Iterations
+		if iterations == 0 {
+			iterations = defaultMatchIterations
+		}
+		seed := time.Now().UnixNano()
+		if req.Seed != nil {
+			seed = *req.Seed
+		}
+
+		res, err := simulateMatchWithContext(c.UserContext(), *req, teamA, teamB, iterations, seed)
+		if err != nil {
+			return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "Simulation cancelled"})
+		}
 		return c.JSON(res)
 	})
 
@@ -224,8 +280,18 @@ func setupApp() *fiber.App {
 		if err := c.BodyParser(req); err != nil {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 		}
+		if err := validateSimulationRequest(req.Weights); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
 
-		res := simulateTournament(req.Weights)
+		seed := time.Now().UnixNano()
+		if req.Seed != nil {
+			seed = *req.Seed
+		}
+		res, err := simulateTournamentWithContext(c.UserContext(), req.Weights, seed)
+		if err != nil {
+			return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "Tournament simulation cancelled"})
+		}
 		return c.JSON(res)
 	})
 
@@ -234,8 +300,26 @@ func setupApp() *fiber.App {
 		if err := c.BodyParser(req); err != nil {
 			return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 		}
+		if err := validateSimulationRequest(req.Weights); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
+		if req.Simulations < 0 || req.Simulations > maxBacktestSims {
+			return c.Status(400).JSON(fiber.Map{"error": fmt.Sprintf("simulations must be between 1 and %d", maxBacktestSims)})
+		}
+		totalSims := req.Simulations
+		if totalSims == 0 {
+			totalSims = defaultBacktestSims
+		}
+		seed := time.Now().UnixNano()
+		if req.Seed != nil {
+			seed = *req.Seed
+		}
 
-		return c.JSON(simulateBacktest(req.Weights, 100, 20))
+		res, err := simulateBacktestWithContext(c.UserContext(), req.Weights, totalSims, 20, seed)
+		if err != nil {
+			return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "Backtest cancelled"})
+		}
+		return c.JSON(res)
 	})
 
 	return app
@@ -303,81 +387,148 @@ func simulateMatchConcurrent(req SimulationRequest, teamA, teamB TeamStats, iter
 }
 
 func simulateMatchWithSeed(req SimulationRequest, teamA, teamB TeamStats, iterations int, baseSeed int64) SimulationResponse {
+	res, _ := simulateMatchWithContext(context.Background(), req, teamA, teamB, iterations, baseSeed)
+	return res
+}
+
+func wilsonInterval95(successes, n int) [2]float64 {
+	if n <= 0 {
+		return [2]float64{0, 0}
+	}
+	const z = 1.959963984540054 // 95% two-sided normal quantile
+	nf := float64(n)
+	p := float64(successes) / nf
+	z2 := z * z
+	denom := 1.0 + z2/nf
+	center := (p + z2/(2.0*nf)) / denom
+	halfWidth := (z / denom) * math.Sqrt((p*(1.0-p))/nf+z2/(4.0*nf*nf))
+	return [2]float64{math.Max(0.0, center-halfWidth), math.Min(1.0, center+halfWidth)}
+}
+
+func outcomeEntropy(probs ...float64) float64 {
+	if len(probs) <= 1 {
+		return 0.0
+	}
+	var h float64
+	for _, p := range probs {
+		if p > 0 {
+			h -= p * math.Log2(p)
+		}
+	}
+	maxH := math.Log2(float64(len(probs)))
+	if maxH <= 0 {
+		return 0.0
+	}
+	return math.Min(1.0, math.Max(0.0, h/maxH))
+}
+
+func runMatchWorker(ctx context.Context, req SimulationRequest, baseScoreA, baseScoreB float64, workerIters int, baseSeed int64, workerIdx int) matchWorkerTotals {
+	// Distinct non-zero stride per worker prevents identical PCG streams across concurrent goroutines.
+	seed1 := uint64(baseSeed) ^ (uint64(workerIdx+1) * 0x9e3779b97f4a7c15)
+	seed2 := uint64(workerIdx+1)*0xbf58476d1ce4e5b9 + 1
+	localRand := rand.New(rand.NewPCG(seed1, seed2))
+	var local matchWorkerTotals
+
+	for i := 0; i < workerIters; i++ {
+		if i&255 == 0 && ctx.Err() != nil {
+			return local
+		}
+
+		rngA := 1.0 + (localRand.Float64()*2-1)*req.RandomWeight
+		rngB := 1.0 + (localRand.Float64()*2-1)*req.RandomWeight
+
+		finalA, finalB := baseScoreA*rngA, baseScoreB*rngB
+
+		noise := 0.0
+		if req.RandomWeight > 0 {
+			noise = localRand.NormFloat64() * 0.8
+		}
+		gA := math.Max(0, (finalA-finalB)/500.0+1.1+noise)
+		gB := math.Max(0, (finalB-finalA)/500.0+1.1+noise)
+
+		local.totalGA += gA
+		local.totalGB += gB
+
+		if int(gA) > int(gB) {
+			local.winsA++
+		} else if int(gB) > int(gA) {
+			local.winsB++
+		} else {
+			local.draws++
+		}
+	}
+
+	return local
+}
+
+func simulateMatchWithContext(ctx context.Context, req SimulationRequest, teamA, teamB TeamStats, iterations int, baseSeed int64) (SimulationResponse, error) {
+	return simulateMatchExecution(ctx, req, teamA, teamB, iterations, baseSeed, true)
+}
+
+func simulateMatchExecution(ctx context.Context, req SimulationRequest, teamA, teamB TeamStats, iterations int, baseSeed int64, parallel bool) (SimulationResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return SimulationResponse{}, err
+	}
+
 	modA, modB := calculateModifiers(req, teamA, teamB)
 	if iterations <= 0 {
 		return SimulationResponse{
 			Analysis: buildMatchAnalysis(req, teamA, teamB, modA, modB, 0, 0, 0),
-		}
+			SeedUsed: baseSeed,
+		}, nil
 	}
-
-	numWorkers := 10
-	if iterations < numWorkers {
-		numWorkers = iterations
-	}
-
-	baseIters := iterations / numWorkers
-	rem := iterations % numWorkers
 
 	crisisA := effectiveCrisisModifier(teamA)
 	crisisB := effectiveCrisisModifier(teamB)
 	baseScoreA := ((teamA.BaseElo * req.EloWeight) + (teamA.OptaRating * 10 * req.OptaWeight) + (teamA.SocioScore * 100 * req.SocioWeight)) * modA * crisisA
 	baseScoreB := ((teamB.BaseElo * req.EloWeight) + (teamB.OptaRating * 10 * req.OptaWeight) + (teamB.SocioScore * 100 * req.SocioWeight)) * modB * crisisB
 
-	workerResults := make([]matchWorkerTotals, numWorkers)
-	var wg sync.WaitGroup
-
-	for w := 0; w < numWorkers; w++ {
-		iters := baseIters
-		if w < rem {
-			iters++
-		}
-		wg.Add(1)
-		go func(workerIdx, workerIters int) {
-			defer wg.Done()
-			// Distinct non-zero stride per worker prevents identical PRNG seeds across concurrent goroutines.
-			workerSeed := baseSeed + int64(workerIdx+1)*1140071481932319848
-			localRand := rand.New(rand.NewSource(workerSeed))
-			var local matchWorkerTotals
-
-			for i := 0; i < workerIters; i++ {
-				rngA := 1.0 + (localRand.Float64()*2-1)*req.RandomWeight
-				rngB := 1.0 + (localRand.Float64()*2-1)*req.RandomWeight
-
-				finalA, finalB := baseScoreA*rngA, baseScoreB*rngB
-
-				noise := 0.0
-				if req.RandomWeight > 0 {
-					noise = localRand.NormFloat64() * 0.8
-				}
-				gA := math.Max(0, (finalA-finalB)/500.0+1.1+noise)
-				gB := math.Max(0, (finalB-finalA)/500.0+1.1+noise)
-
-				local.totalGA += gA
-				local.totalGB += gB
-
-				if int(gA) > int(gB) {
-					local.winsA++
-				} else if int(gB) > int(gA) {
-					local.winsB++
-				} else {
-					local.draws++
-				}
-			}
-
-			workerResults[workerIdx] = local
-		}(w, iters)
-	}
-
-	wg.Wait()
-
 	var winsA, winsB, draws int
 	var totalGA, totalGB float64
-	for _, wr := range workerResults {
-		winsA += wr.winsA
-		winsB += wr.winsB
-		draws += wr.draws
-		totalGA += wr.totalGA
-		totalGB += wr.totalGB
+
+	if !parallel || iterations < 256 {
+		local := runMatchWorker(ctx, req, baseScoreA, baseScoreB, iterations, baseSeed, 0)
+		if err := ctx.Err(); err != nil {
+			return SimulationResponse{}, err
+		}
+		winsA, winsB, draws = local.winsA, local.winsB, local.draws
+		totalGA, totalGB = local.totalGA, local.totalGB
+	} else {
+		numWorkers := 10
+		if iterations < numWorkers {
+			numWorkers = iterations
+		}
+
+		baseIters := iterations / numWorkers
+		rem := iterations % numWorkers
+
+		workerResults := make([]matchWorkerTotals, numWorkers)
+		var wg sync.WaitGroup
+
+		for w := 0; w < numWorkers; w++ {
+			iters := baseIters
+			if w < rem {
+				iters++
+			}
+			wg.Add(1)
+			go func(workerIdx, workerIters int) {
+				defer wg.Done()
+				workerResults[workerIdx] = runMatchWorker(ctx, req, baseScoreA, baseScoreB, workerIters, baseSeed, workerIdx)
+			}(w, iters)
+		}
+
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return SimulationResponse{}, err
+		}
+
+		for _, wr := range workerResults {
+			winsA += wr.winsA
+			winsB += wr.winsB
+			draws += wr.draws
+			totalGA += wr.totalGA
+			totalGB += wr.totalGB
+		}
 	}
 
 	winProbA := float64(winsA) / float64(iterations)
@@ -385,13 +536,19 @@ func simulateMatchWithSeed(req SimulationRequest, teamA, teamB TeamStats, iterat
 	drawProb := float64(draws) / float64(iterations)
 
 	return SimulationResponse{
-		WinProbA:      winProbA,
-		WinProbB:      winProbB,
-		DrawProb:      drawProb,
-		ExpectedGoalA: totalGA / float64(iterations),
-		ExpectedGoalB: totalGB / float64(iterations),
-		Analysis:      buildMatchAnalysis(req, teamA, teamB, modA, modB, winProbA, winProbB, drawProb),
-	}
+		WinProbA:       winProbA,
+		WinProbB:       winProbB,
+		DrawProb:       drawProb,
+		WinProbACI:     wilsonInterval95(winsA, iterations),
+		WinProbBCI:     wilsonInterval95(winsB, iterations),
+		DrawProbCI:     wilsonInterval95(draws, iterations),
+		OutcomeEntropy: outcomeEntropy(winProbA, winProbB, drawProb),
+		ExpectedGoalA:  totalGA / float64(iterations),
+		ExpectedGoalB:  totalGB / float64(iterations),
+		Analysis:       buildMatchAnalysis(req, teamA, teamB, modA, modB, winProbA, winProbB, drawProb),
+		Iterations:     iterations,
+		SeedUsed:       baseSeed,
+	}, nil
 }
 
 func calculateModifiers(req SimulationRequest, teamA, teamB TeamStats) (float64, float64) {
@@ -428,6 +585,14 @@ func calculateModifiers(req SimulationRequest, teamA, teamB TeamStats) (float64,
 }
 
 func simulateBacktest(weights SimulationRequest, totalSims, numWorkers int) BacktestResponse {
+	res, _ := simulateBacktestWithContext(context.Background(), weights, totalSims, numWorkers, time.Now().UnixNano())
+	return res
+}
+
+func simulateBacktestWithContext(ctx context.Context, weights SimulationRequest, totalSims, numWorkers int, baseSeed int64) (BacktestResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return BacktestResponse{}, err
+	}
 	if totalSims <= 0 {
 		totalSims = 1
 	}
@@ -449,8 +614,15 @@ func simulateBacktest(weights SimulationRequest, totalSims, numWorkers int) Back
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range jobs {
-				res := simulateTournament(weights)
+			for simIdx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				simSeed := baseSeed + int64(simIdx+1)*7919
+				res, err := simulateTournamentInternal(ctx, weights, simSeed, false, false)
+				if err != nil {
+					return
+				}
 				mu.Lock()
 				championCounts[res.Final.Winner]++
 				totalConfidence += res.GlobalConfidence
@@ -465,12 +637,27 @@ func simulateBacktest(weights SimulationRequest, totalSims, numWorkers int) Back
 	close(jobs)
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return BacktestResponse{}, err
+	}
+
 	deterministicWeights := weights
 	deterministicWeights.RandomWeight = 0.0
-	mostProbable := simulateTournament(deterministicWeights)
+	mostProbable, err := simulateTournamentInternal(ctx, deterministicWeights, baseSeed, false, false)
+	if err != nil {
+		return BacktestResponse{}, err
+	}
 
 	execTime := time.Since(start).Milliseconds()
-	avgSurprise := 1.0 - (totalConfidence / float64(totalSims))
+	avgConf := totalConfidence / float64(totalSims)
+	avgSurprise := 1.0 - avgConf
+
+	addLog(SimulationLog{
+		ID:         fmt.Sprintf("BKT-%d", time.Now().UnixNano()),
+		Timestamp:  time.Now(),
+		Type:       fmt.Sprintf("Backtest (%dx)", totalSims),
+		Confidence: avgConf,
+	})
 
 	return BacktestResponse{
 		SimulationsRun:         totalSims,
@@ -478,7 +665,7 @@ func simulateBacktest(weights SimulationRequest, totalSims, numWorkers int) Back
 		AverageSurpriseFactor:  avgSurprise,
 		ExecutionTimeMs:        execTime,
 		MostProbableTournament: mostProbable,
-	}
+	}, nil
 }
 
 func sortStandings(list []GroupStanding) {
@@ -498,20 +685,39 @@ func sortStandings(list []GroupStanding) {
 
 // simulateTournament runs the 48-team 2026 FIFA World Cup format (12 groups + 32-team bracket).
 func simulateTournament(weights SimulationRequest) TournamentResponse {
-	groupsResult := make(map[string][]GroupStanding)
-	var allThirds []GroupStanding
+	res, _ := simulateTournamentWithContext(context.Background(), weights, time.Now().UnixNano())
+	return res
+}
 
-	for _, g := range TournamentGroups {
-		standings := make(map[string]*GroupStanding)
-		for _, t := range g.Teams {
+func simulateTournamentWithContext(ctx context.Context, weights SimulationRequest, baseSeed int64) (TournamentResponse, error) {
+	return simulateTournamentInternal(ctx, weights, baseSeed, true, true)
+}
+
+func simulateTournamentInternal(ctx context.Context, weights SimulationRequest, baseSeed int64, parallelStages bool, recordLog bool) (TournamentResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return TournamentResponse{}, err
+	}
+
+	groupSlices := make([][]GroupStanding, len(TournamentGroups))
+
+	computeGroup := func(idx int, grp Group) {
+		standings := make(map[string]*GroupStanding, len(grp.Teams))
+		for _, t := range grp.Teams {
 			standings[t] = &GroupStanding{TeamName: t}
 		}
 
-		for i := 0; i < len(g.Teams); i++ {
-			for j := i + 1; j < len(g.Teams); j++ {
-				tA := TeamsDB[g.Teams[i]]
-				tB := TeamsDB[g.Teams[j]]
-				res := simulateMatchConcurrent(weights, tA, tB, 7000)
+		for i := 0; i < len(grp.Teams); i++ {
+			for j := i + 1; j < len(grp.Teams); j++ {
+				if ctx.Err() != nil {
+					return
+				}
+				tA := TeamsDB[grp.Teams[i]]
+				tB := TeamsDB[grp.Teams[j]]
+				matchSeed := baseSeed + int64(idx+1)*1000003 + int64(i*17+j)
+				res, err := simulateMatchExecution(ctx, weights, tA, tB, 7000, matchSeed, parallelStages)
+				if err != nil {
+					return
+				}
 
 				if res.WinProbA > res.WinProbB && res.WinProbA > res.DrawProb {
 					standings[tA.Name].Points += 3
@@ -533,7 +739,33 @@ func simulateTournament(weights SimulationRequest) TournamentResponse {
 			groupSorted = append(groupSorted, *v)
 		}
 		sortStandings(groupSorted)
+		groupSlices[idx] = groupSorted
+	}
 
+	if parallelStages {
+		var groupWG sync.WaitGroup
+		for gIdx, g := range TournamentGroups {
+			groupWG.Add(1)
+			go func(idx int, grp Group) {
+				defer groupWG.Done()
+				computeGroup(idx, grp)
+			}(gIdx, g)
+		}
+		groupWG.Wait()
+	} else {
+		for gIdx, g := range TournamentGroups {
+			computeGroup(gIdx, g)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return TournamentResponse{}, err
+	}
+
+	groupsResult := make(map[string][]GroupStanding, len(TournamentGroups))
+	allThirds := make([]GroupStanding, 0, len(TournamentGroups))
+	for idx, g := range TournamentGroups {
+		groupSorted := groupSlices[idx]
 		groupsResult[g.Group] = groupSorted
 		if len(groupSorted) >= 3 {
 			allThirds = append(allThirds, groupSorted[2])
@@ -552,7 +784,7 @@ func simulateTournament(weights SimulationRequest) TournamentResponse {
 	}
 
 	if len(winners) < 12 || len(runners) < 12 || len(allThirds) < 8 {
-		return TournamentResponse{Groups: groupsResult}
+		return TournamentResponse{Groups: groupsResult}, nil
 	}
 
 	thirds := make([]string, 8)
@@ -578,13 +810,28 @@ func simulateTournament(weights SimulationRequest) TournamentResponse {
 	qualified32[28], qualified32[29] = winners[8], thirds[7]
 	qualified32[30], qualified32[31] = winners[10], winners[11]
 
-	tieRand := rand.New(rand.NewSource(time.Now().UnixNano()))
+	tieRand := rand.New(rand.NewPCG(uint64(baseSeed)^0x517cc1b727220a95, uint64(baseSeed)+0x9e3779b97f4a7c15))
 
-	round32, conf32 := simulatePhase(qualified32, weights, "Round of 32", tieRand)
-	round16, conf16 := simulatePhase(extractWinners(round32), weights, "Round of 16", tieRand)
-	quarters, conf8 := simulatePhase(extractWinners(round16), weights, "Quarter-Finals", tieRand)
-	semis, conf4 := simulatePhase(extractWinners(quarters), weights, "Semi-Finals", tieRand)
-	finalPhase, conf2 := simulatePhase(extractWinners(semis), weights, "Final", tieRand)
+	round32, conf32, err := simulatePhaseWithContext(ctx, qualified32, weights, "Round of 32", tieRand, baseSeed+101, parallelStages)
+	if err != nil {
+		return TournamentResponse{}, err
+	}
+	round16, conf16, err := simulatePhaseWithContext(ctx, extractWinners(round32), weights, "Round of 16", tieRand, baseSeed+202, parallelStages)
+	if err != nil {
+		return TournamentResponse{}, err
+	}
+	quarters, conf8, err := simulatePhaseWithContext(ctx, extractWinners(round16), weights, "Quarter-Finals", tieRand, baseSeed+303, parallelStages)
+	if err != nil {
+		return TournamentResponse{}, err
+	}
+	semis, conf4, err := simulatePhaseWithContext(ctx, extractWinners(quarters), weights, "Semi-Finals", tieRand, baseSeed+404, parallelStages)
+	if err != nil {
+		return TournamentResponse{}, err
+	}
+	finalPhase, conf2, err := simulatePhaseWithContext(ctx, extractWinners(semis), weights, "Final", tieRand, baseSeed+505, parallelStages)
+	if err != nil {
+		return TournamentResponse{}, err
+	}
 
 	var final MatchNode
 	if len(finalPhase) > 0 {
@@ -593,12 +840,14 @@ func simulateTournament(weights SimulationRequest) TournamentResponse {
 
 	avgConf := (conf32 + conf16 + conf8 + conf4 + conf2) / 31.0
 
-	addLog(SimulationLog{
-		ID:         fmt.Sprintf("TRN-%d", time.Now().UnixNano()),
-		Timestamp:  time.Now(),
-		Type:       "Tournament",
-		Confidence: avgConf,
-	})
+	if recordLog {
+		addLog(SimulationLog{
+			ID:         fmt.Sprintf("TRN-%d", time.Now().UnixNano()),
+			Timestamp:  time.Now(),
+			Type:       "Tournament",
+			Confidence: avgConf,
+		})
+	}
 
 	return TournamentResponse{
 		Groups:           groupsResult,
@@ -608,7 +857,7 @@ func simulateTournament(weights SimulationRequest) TournamentResponse {
 		Semis:            semis,
 		Final:            final,
 		GlobalConfidence: avgConf,
-	}
+	}, nil
 }
 
 func extractWinners(matches []MatchNode) []string {
@@ -619,13 +868,16 @@ func extractWinners(matches []MatchNode) []string {
 	return winners
 }
 
-func simulatePhase(teams []string, weights SimulationRequest, phaseName string, tieRand *rand.Rand) ([]MatchNode, float64) {
+func simulatePhaseWithContext(ctx context.Context, teams []string, weights SimulationRequest, phaseName string, tieRand *rand.Rand, phaseSeed int64, parallelStages bool) ([]MatchNode, float64, error) {
 	var matches []MatchNode
 	var totalConfidence float64
 	for i := 0; i+1 < len(teams); i += 2 {
 		tA := TeamsDB[teams[i]]
 		tB := TeamsDB[teams[i+1]]
-		res := simulateMatchConcurrent(weights, tA, tB, 7000)
+		res, err := simulateMatchExecution(ctx, weights, tA, tB, 7000, phaseSeed+int64(i), parallelStages)
+		if err != nil {
+			return nil, 0, err
+		}
 
 		winner := tA.Name
 		matchConf := res.WinProbA
@@ -648,5 +900,5 @@ func simulatePhase(teams []string, weights SimulationRequest, phaseName string, 
 			Winner: winner,
 		})
 	}
-	return matches, totalConfidence
+	return matches, totalConfidence, nil
 }
