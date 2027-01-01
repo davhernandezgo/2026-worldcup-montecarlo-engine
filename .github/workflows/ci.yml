@@ -31,6 +31,13 @@ jobs:
           go-version: '1.22'
           cache-dependency-path: backend/go.sum
 
+      - name: Verify repository hygiene
+        working-directory: .
+        run: |
+          test -f LICENSE
+          test -f .gitignore
+          test -f .github/PULL_REQUEST_TEMPLATE.md
+
       - name: Check formatting (gofmt)
         run: test -z "$(gofmt -l .)"
 
@@ -42,6 +49,12 @@ jobs:
 
       - name: Run unit & concurrency tests (-race + coverage)
         run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Enforce minimum Go statement coverage (>= 80%)
+        run: |
+          TOTAL_COV=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%", "", $3); print $3}')
+          echo "Total Go statement coverage: ${TOTAL_COV}%"
+          awk -v cov="$TOTAL_COV" 'BEGIN { if (cov + 0 < 80.0) { printf "Coverage %.1f%% is below required 80.0%%\n", cov; exit 1 } }'
 
       - name: Run Monte Carlo benchmark smoke suite
         run: go test -run=^$ -bench=BenchmarkSimulate -benchmem -benchtime=50ms ./...
