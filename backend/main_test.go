@@ -262,9 +262,13 @@ func TestValidateSimulationRequest(t *testing.T) {
 		mod  func(*SimulationRequest)
 	}{
 		{"negative optaWeight", func(r *SimulationRequest) { r.OptaWeight = -0.1 }},
+		{"NaN optaWeight", func(r *SimulationRequest) { r.OptaWeight = math.NaN() }},
+		{"Inf eloWeight", func(r *SimulationRequest) { r.EloWeight = math.Inf(1) }},
 		{"randomWeight > 1", func(r *SimulationRequest) { r.RandomWeight = 1.5 }},
 		{"negative travel", func(r *SimulationRequest) { r.TravelA = -1 }},
+		{"NaN travelB", func(r *SimulationRequest) { r.TravelB = math.NaN() }},
 		{"wbgt too high", func(r *SimulationRequest) { r.WBGT = 75 }},
+		{"NaN wbgt", func(r *SimulationRequest) { r.WBGT = math.NaN() }},
 		{"iterations exceed max", func(r *SimulationRequest) { r.Iterations = maxMatchIterations + 1 }},
 	}
 
@@ -381,6 +385,63 @@ func TestSimulateTournamentWithSeed_Deterministic(t *testing.T) {
 
 	if !reflect.DeepEqual(t1, t2) {
 		t.Fatalf("parallel group-stage tournament simulation is non-deterministic for identical seed")
+	}
+}
+
+func TestExtendedMatchProbabilitiesAndParallelKnockoutParity(t *testing.T) {
+	ensureTestDataLoaded(t)
+	req := SimulationRequest{
+		OptaWeight:   0.35,
+		EloWeight:    0.35,
+		SocioWeight:  0.15,
+		EnvWeight:    0.05,
+		RandomWeight: 0.10,
+	}
+	res := simulateMatchWithSeed(req, TeamsList[0], TeamsList[1], 3000, 12345)
+	for name, p := range map[string]float64{
+		"over25Prob":         res.Over25Prob,
+		"bothTeamsScoreProb": res.BothTeamsScoreProb,
+		"cleanSheetProbA":    res.CleanSheetProbA,
+		"cleanSheetProbB":    res.CleanSheetProbB,
+	} {
+		if p < 0 || p > 1 || math.IsNaN(p) {
+			t.Fatalf("probability %s out of range [0,1]: %v", name, p)
+		}
+	}
+
+	// Verify parallel knockout matches are strictly deterministic across repeated runs for the same seed.
+	teams := make([]string, 8)
+	for i := 0; i < 8; i++ {
+		teams[i] = TeamsList[i].Name
+	}
+	par1, conf1, err := simulatePhaseWithContext(context.Background(), teams, req, "Quarter-Finals", 777, true)
+	if err != nil {
+		t.Fatalf("parallel knockout phase 1 failed: %v", err)
+	}
+	par2, conf2, err := simulatePhaseWithContext(context.Background(), teams, req, "Quarter-Finals", 777, true)
+	if err != nil {
+		t.Fatalf("parallel knockout phase 2 failed: %v", err)
+	}
+	if !reflect.DeepEqual(par1, par2) || math.Abs(conf1-conf2) > 1e-9 {
+		t.Fatalf("parallel knockout results were non-deterministic: run1=%+v run2=%+v", par1, par2)
+	}
+	if len(par1) != 4 {
+		t.Fatalf("expected 4 Quarter-Final matches, got %d", len(par1))
+	}
+}
+
+func TestSimulateTournamentUnknownTeamReturnsError(t *testing.T) {
+	ensureTestDataLoaded(t)
+	origGroups := TournamentGroups
+	defer func() { TournamentGroups = origGroups }()
+
+	TournamentGroups = []Group{
+		{Group: "Z", Teams: []string{TeamsList[0].Name, "NonExistentFC"}},
+	}
+	weights := SimulationRequest{OptaWeight: 0.5, EloWeight: 0.5}
+	_, err := simulateTournamentWithContext(context.Background(), weights, 42)
+	if err == nil {
+		t.Fatal("expected explicit error for unknown team in group instead of panic")
 	}
 }
 
